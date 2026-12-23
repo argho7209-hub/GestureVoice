@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>GestureVoice</title>
+<style>
+:root{color-scheme:dark;--bg:#0d1326;--card:#19223f;--line:#34406b;--ink:#fff;--dim:#b7c0e0;--sun:#ffd23f;--teal:#4de1c1;--bad:#ff7b7b}
+*{box-sizing:border-box;margin:0}
+body{background:var(--bg);color:var(--ink);font:17px/1.4 system-ui,sans-serif;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+main{max-width:640px;margin:auto;padding:12px;display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
+button,input{font:inherit;color:var(--ink);border:2px solid var(--line);border-radius:12px;background:var(--card);min-height:52px;padding:0 14px}
+button{font-weight:700;cursor:pointer}
+button:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid var(--teal)}
+.seg{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+.seg button[aria-pressed=true]{background:var(--sun);border-color:var(--sun);color:var(--bg)}
+#espBox{display:grid;grid-template-columns:1fr auto;gap:6px}
+#espBox[hidden]{display:none}
+#espState{grid-column:1/-1;color:var(--dim)}
+#stage{position:relative;background:#000;border-radius:24px;overflow:hidden;aspect-ratio:3/4;max-height:58vh;width:100%}
+#view{width:100%;height:100%;object-fit:contain;display:block}
+#badge{position:absolute;max-width:calc(100% - 24px);left:12px;top:12px;background:#0d1326d9;border-radius:99px;padding:6px 14px;font-weight:700}
+/* sources stay in the page (not display:none) so the browser keeps decoding frames */
+.src{position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none}
+.bar{height:14px;background:var(--card);border-radius:99px;overflow:hidden}
+#fill{height:100%;width:0;background:var(--teal)}
+#word{font-size:clamp(3rem,15vw,5.5rem);font-weight:900;line-height:1.05;text-align:center;color:var(--sun);min-height:1.1em}
+#sentence{background:var(--card);border-radius:16px;padding:14px;height:96px;overflow-y:auto;font-size:1.35rem}
+#sentence:empty::before{content:"Confirmed words appear here.";color:var(--dim);font-size:1rem}
+.actions{display:grid;grid-template-columns:2fr 1fr 1fr;gap:6px}
+details{background:var(--card);border-radius:16px;padding:0 14px}
+summary{padding:14px 0;font-weight:700;cursor:pointer}
+li{list-style:none;display:grid;grid-template-columns:2.2em 1fr auto;padding:10px 0;border-top:1px solid var(--line);align-items:center}
+li b{color:var(--sun)}ul{padding:0}
+#start{position:fixed;inset:0;z-index:5;background:var(--bg);display:grid;place-content:center;text-align:center;gap:16px;padding:24px}
+#start[hidden]{display:none}
+#start h1{font-size:2.8rem}
+#start button{background:var(--sun);color:var(--bg);min-height:64px;font-size:1.3rem}
+</style>
+</head>
+<body>
+<div id="start">
+  <h1>GestureVoice</h1>
+  <p>Hold a hand sign for one second and your phone says the word.</p>
+  <button id="startBtn">Start camera and sound</button>
+</div>
+
+<main>
+  <div class="seg" role="group" aria-label="Video source">
+    <button data-src="user" aria-pressed="true">Front</button>
+    <button data-src="environment" aria-pressed="false">Rear</button>
+    <button data-src="esp" aria-pressed="false">ESP32-CAM</button>
+  </div>
+  <div id="espBox" hidden>
+    <input id="url" type="url" value="http://192.168.4.1/stream" aria-label="Stream URL">
+    <button id="connect">Connect</button>
+    <p id="espState">⚪ Not connected</p>
+  </div>
+
+  <div id="stage"><canvas id="view"></canvas><div id="badge">Loading AI…</div></div>
+  <div class="bar" role="progressbar" aria-label="Hold progress"><div id="fill"></div></div>
+  <div id="word" aria-live="polite">…</div>
+  <div id="sentence"></div>
+  <div class="actions">
+    <button id="speak">Speak full sentence</button>
+    <button id="clear">Clear</button>
+    <button id="mute" aria-pressed="false">Mute</button>
+  </div>
+  <details><summary>Gesture Guide</summary><ul id="guide"></ul></details>
+</main>
+<video id="video" class="src" playsinline muted autoplay></video>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const video = $('video'), view = $('view'), ctx = view.getContext('2d');
+const frame = document.createElement('canvas'), fctx = frame.getContext('2d'); // copy of latest frame
+
+const GESTURES = {
+  palm:  ['✋','Open Palm','Hello'],
+  up:    ['👍','Thumbs Up','Yes, good'],
+  down:  ['👎','Thumbs Down','No'],
+  peace: ['✌️','Peace Sign','Thank you'],
+  fist:  ['✊','Closed Fist','Help'],
+  point: ['☝️','Pointing Up','Water']
+};
+$('guide').innerHTML = Object.values(GESTURES)
+  .map(([e,n,w]) => `<li><span>${e}</span><span>${n}</span><b>${w}</b></li>`).join('');
+
+let mode = 'user', token = 0, stream = null, espImg = null, espTimer = 0;
+let camError = '';
+let hands = null, ready = false, busy = false, landmarks = null, sentToken = 0, lastTime = -1;
+
+/* ---------- Video sources ---------- */
+function stopSources() {
+  token++; landmarks = null; lastTime = -1; clearTimeout(espTimer);
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null; video.srcObject = null;
+  if (espImg) { espImg.onerror = null; espImg.src = ''; espImg.remove(); espImg = null; } // closes MJPEG
+  ctx.clearRect(0, 0, view.width, view.height);
+  resetHold();
+}
+
+async function selectSource(next) {
+  stopSources(); mode = next; camError = '';
+  document.querySelectorAll('.seg button').forEach(b => b.setAttribute('aria-pressed', b.dataset.src === next));
+  $('espBox').hidden = next !== 'esp';
+  if (next === 'esp') { $('espState').textContent = '⚪ Not connected'; return; }
+  const mine = token;
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({
+      audio: false, video: { facingMode: { ideal: next }, width: { ideal: 640 }, height: { ideal: 480 } }
+    });
+    if (mine !== token) return s.getTracks().forEach(t => t.stop()); // user switched meanwhile
+    stream = s; video.srcObject = s; await video.play();
+  } catch (e) {
+    if (mine === token) camError = `Camera blocked (${e.name}). Open in Chrome from an https link.`;
+  }
+}
+
+/* ---------- ESP32-CAM hook ----------
+   An MJPEG stream is a never-ending series of JPEGs. An <img> decodes it natively and always
+   holds the newest one. The frame loop below copies that picture onto the `frame` canvas,
+   which feeds both the preview and MediaPipe. crossOrigin needs the ESP32 to send
+   "Access-Control-Allow-Origin: *", otherwise the pixels cannot be read. */
+function connectESP() {
+  stopSources(); mode = 'esp';
+  const img = espImg = new Image();
+  img.className = 'src'; img.crossOrigin = 'anonymous';
+  const fail = () => {
+    $('espState').textContent = '🔴 Failed. Check Wi-Fi, URL, CORS header and insecure-content permission.';
+    clearTimeout(espTimer);
+  };
+  img.onerror = fail;
+  $('espState').textContent = '🟡 Connecting…';
+  img.src = $('url').value.trim();
+  document.body.appendChild(img);
+  const began = Date.now();
+  (function check() {
+    if (img !== espImg) return;
+    if (img.naturalWidth) $('espState').textContent = '🟢 Connected';
+    else if (Date.now() - began > 8000) fail();
+    else espTimer = setTimeout(check, 250);
+  })();
+}
+
+/* ---------- Frame loop ---------- */
+function loop() {
+  requestAnimationFrame(loop);
+  const el = mode === 'esp' ? espImg : video;
+  const w = el ? (el.videoWidth || el.naturalWidth) : 0;
+  const h = el ? (el.videoHeight || el.naturalHeight) : 0;
+  if (!w || !h) { $('badge').textContent = camError || (ready ? 'No video' : 'Loading AI…'); return; }
+  if (frame.width !== w || frame.height !== h) {
+    frame.width = view.width = w; frame.height = view.height = h;
+    $('stage').style.aspectRatio = `${w}/${h}`;
+  }
+  try { fctx.drawImage(el, 0, 0, w, h); } catch (e) { return; }
+  draw(w, h);
+  if (!ready) { $('badge').textContent = 'Loading AI…'; return; }
+  const fresh = mode === 'esp' || video.currentTime !== lastTime;
+  if (!busy && fresh) {
+    busy = true; sentToken = token; lastTime = video.currentTime;
+    hands.send({ image: frame }).catch(() => {}).finally(() => busy = false);
+  }
+  updateHold(w, h);
+}
+
+// Video and skeleton share one canvas, so they stay aligned. Front camera is mirrored.
+function draw(w, h) {
+  ctx.save();
+  if (mode === 'user') { ctx.translate(w, 0); ctx.scale(-1, 1); }
+  ctx.drawImage(frame, 0, 0);
+  if (landmarks) {
+    const u = Math.max(w, h) / 200;
+    ctx.strokeStyle = '#4de1c1'; ctx.lineWidth = u;
+    for (const [a, b] of window.HAND_CONNECTIONS) {
+      ctx.beginPath(); ctx.moveTo(landmarks[a].x*w, landmarks[a].y*h);
+      ctx.lineTo(landmarks[b].x*w, landmarks[b].y*h); ctx.stroke();
+    }
+    ctx.fillStyle = '#ffd23f';
+    for (const p of landmarks) { ctx.beginPath(); ctx.arc(p.x*w, p.y*h, u*1.1, 0, 7); ctx.fill(); }
+  }
+  ctx.restore();
+}
+
+/* ---------- Gesture classification ---------- */
+function classify(lm, w, h) {
+  const p = lm.map(q => ({ x: q.x*w, y: q.y*h, z: q.z*w })); // undo aspect distortion
+  const sub = (a, b) => [p[a].x-p[b].x, p[a].y-p[b].y, p[a].z-p[b].z];
+  const dist = (a, b) => Math.hypot(...sub(a, b));
+  const cos = (a, b) => (a[0]*b[0]+a[1]*b[1]+a[2]*b[2]) / (Math.hypot(...a)*Math.hypot(...b) || 1);
+  // A finger is extended if it is fairly straight and its tip is well away from the wrist.
+  const ext = m => cos(sub(m+1, m), sub(m+3, m+1)) > 0.5 && dist(m+3, 0) > dist(m+1, 0) * 1.1;
+  const [i, m, r, k] = [5, 9, 13, 17].map(ext);
+  const thumb = cos(sub(3, 2), sub(4, 3)) > 0.6 && dist(4, 5) > dist(0, 9) * 0.55;
+  const vertical = (tip, base) => sub(tip, base)[1] / (dist(tip, base) || 1); // -1 = up, 1 = down
+
+  if (i && m && r && k) return thumb ? 'palm' : null;
+  if (i && m && !r && !k) return 'peace';
+  if (i && !m && !r && !k) return vertical(8, 5) < -0.7 ? 'point' : null;
+  if (!i && !m && !r && !k) {
+    if (!thumb) return 'fist';
+    const v = vertical(4, 2);
+    return v < -0.7 ? 'up' : v > 0.7 ? 'down' : null;
+  }
+  return null;
+}
+
+/* ---------- Hold to confirm ---------- */
+let held = null, since = 0, seen = 0, cooldown = 0, locked = null;
+function resetHold() { held = locked = null; $('fill').style.width = '0'; }
+
+function updateHold(w, h) {
+  const now = performance.now();
+  const g = landmarks ? classify(landmarks, w, h) : null;
+  if (g) seen = now;
+  // ignore flickers shorter than 200 ms
+  if (g !== held && (g || now - seen > 200)) { held = g; since = now; }
+  if (locked && held !== locked) locked = null; // released: same word may fire again
+
+  $('badge').textContent = held ? `${GESTURES[held][0]} ${GESTURES[held][1]}`
+    : landmarks ? 'Tracking…' : 'No Hand Detected';
+
+  let progress = 0;
+  if (now < cooldown || !held || held === locked) since = now;
+  else progress = Math.min((now - since) / 1000, 1);
+  $('fill').style.width = (now < cooldown ? 100 : progress * 100) + '%';
+  if (progress === 1) confirmWord(held, now);
+}
+
+/* ---------- Speech and sentence ---------- */
+const words = [];
+let muted = false;
+function say(text) {
+  if (muted || !('speechSynthesis' in window)) return;
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = 'en-US'; u.rate = 0.9;
+  speechSynthesis.speak(u);
+}
+function confirmWord(g, now) {
+  const word = GESTURES[g][2];
+  cooldown = now + 1500; locked = g;
+  words.push(word);
+  $('word').textContent = word;
+  $('sentence').textContent = words.join(' · ');
+  $('sentence').scrollTop = $('sentence').scrollHeight;
+  say(word);
+}
+
+/* ---------- Controls ---------- */
+document.querySelectorAll('.seg button').forEach(b => b.onclick = () => selectSource(b.dataset.src));
+$('connect').onclick = connectESP;
+$('speak').onclick = () => words.length && say(words.join('. '));
+$('clear').onclick = () => {
+  words.length = 0; $('sentence').textContent = ''; $('word').textContent = '…';
+  if ('speechSynthesis' in window) speechSynthesis.cancel();
+};
+$('mute').onclick = () => {
+  muted = !muted;
+  $('mute').textContent = muted ? 'Unmute' : 'Mute';
+  $('mute').setAttribute('aria-pressed', muted);
+  if (muted && 'speechSynthesis' in window) speechSynthesis.cancel();
+};
+$('startBtn').onclick = () => {
+  say('Ready'); // phones only allow speech after a tap
+  $('start').hidden = true;
+  navigator.wakeLock?.request('screen').catch(() => {});
+  selectSource('user');
+};
+
+/* ---------- MediaPipe setup ---------- */
+(async () => {
+  try {
+    hands = new Hands({ locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${f}` });
+    hands.setOptions({ maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: 0.7, minTrackingConfidence: 0.6, selfieMode: false });
+    hands.onResults(r => {
+      if (sentToken === token) landmarks = r.multiHandLandmarks?.[0] || null; // drop stale results
+    });
+    await hands.initialize();
+    ready = true;
+  } catch (e) {
+    $('start').querySelector('p').textContent = 'The hand-tracking model did not load. Connect to the internet and reload.';
+  }
+})();
+loop();
+</script>
+</body>
+</html>
