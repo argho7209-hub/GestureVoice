@@ -24,14 +24,20 @@ button:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid
 .src{position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none}
 .bar{height:14px;background:var(--card);border-radius:99px;overflow:hidden}
 #fill{height:100%;width:0;background:var(--teal)}
-#word{font-size:clamp(3rem,15vw,5.5rem);font-weight:900;line-height:1.05;text-align:center;color:var(--sun);min-height:1.1em}
+#word{font-size:clamp(1.8rem,8vw,3rem);font-weight:900;line-height:1.3;text-align:center;color:var(--sun);min-height:1.1em}
 #sentence{background:var(--card);border-radius:16px;padding:14px;height:96px;overflow-y:auto;font-size:1.35rem}
 #sentence:empty::before{content:"Confirmed words appear here.";color:var(--dim);font-size:1rem}
 .actions{display:grid;grid-template-columns:2fr 1fr 1fr;gap:6px}
 details{background:var(--card);border-radius:16px;padding:0 14px}
 summary{padding:14px 0;font-weight:700;cursor:pointer}
-li{list-style:none;display:grid;grid-template-columns:2.2em 1fr auto;padding:10px 0;border-top:1px solid var(--line);align-items:center}
-li b{color:var(--sun)}ul{padding:0}
+li{list-style:none;padding:4px 0}ul{padding:0}
+li button{width:100%;display:grid;grid-template-columns:2em 1fr;text-align:left;align-items:center;padding:8px 12px}
+.opts{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+select{font:inherit;color:var(--ink);background:var(--card);border:2px solid var(--line);border-radius:12px;min-height:52px;padding:0 10px}
+#grid{display:grid;grid-template-columns:repeat(6,1fr);gap:6px}#grid button{padding:0}
+#grid button.taught{border-color:var(--teal)}#grid button[aria-pressed=true]{background:var(--sun);color:var(--bg)}
+#asl{display:grid;gap:8px}#asl[hidden],#signs[hidden]{display:none!important}
+#note{color:var(--sun)}#note:empty{display:none}
 #start{position:fixed;inset:0;z-index:5;background:var(--bg);display:grid;place-content:center;text-align:center;gap:16px;padding:24px}
 #start[hidden]{display:none}
 #start h1{font-size:2.8rem}
@@ -57,6 +63,12 @@ li b{color:var(--sun)}ul{padding:0}
     <p id="espState">⚪ Not connected</p>
   </div>
 
+  <select id="kind" aria-label="Mode"><option value="phrase">Quick phrases</option><option value="asl">ASL letters (fingerspelling)</option><option value="signs">ASL signs (movement, two hands)</option></select>
+  <div class="opts">
+    <select id="lang" aria-label="Language"><option value="0">English</option><option value="1">বাংলা</option></select>
+    <select id="angle" aria-label="Camera angle"><option value="0">Angle: straight</option><option value="35">Angle: upper right</option><option value="-35">Angle: upper left</option></select>
+  </div>
+  <p id="note" role="status"></p>
   <div id="stage"><canvas id="view"></canvas><div id="badge">Loading AI…</div></div>
   <div class="bar" role="progressbar" aria-label="Hold progress"><div id="fill"></div></div>
   <div id="word" aria-live="polite">…</div>
@@ -66,7 +78,24 @@ li b{color:var(--sun)}ul{padding:0}
     <button id="clear">Clear</button>
     <button id="mute" aria-pressed="false">Mute</button>
   </div>
-  <details><summary>Gesture Guide</summary><ul id="guide"></ul></details>
+  <section id="asl" hidden>
+    <div class="opts"><button id="space">Space (say word)</button><button id="del">Delete letter</button></div>
+    <div id="grid"></div>
+    <p id="how">Tap a letter to see how to make it.</p>
+    <div class="opts"><button id="teach" disabled>Teach this letter</button><button id="forget" disabled>Forget it</button></div>
+  </section>
+  <section id="signs" hidden style="display:grid;gap:8px">
+    <p id="sinfo" role="status">Pick a sign, tap Teach, then do it. Lower your hands after every sign.</p>
+    <select id="signPick" aria-label="Sign"></select>
+    <p id="signHow"></p>
+    <div class="opts"><button id="sTeach">Teach this sign</button><button id="sForget">Forget it</button>
+    <button id="sAdd">Add my own sign</button><button id="sBack">Delete last word</button></div>
+    <input id="newName" placeholder="Name for your own sign" aria-label="New sign name">
+    <label>Matching: strict to loose <input id="loose" type="range" min="0.3" max="1.2" step="0.05" value="0.65" style="width:100%"></label>
+    <div class="opts"><button id="sExport">Back up training</button><button id="sImport">Restore backup</button></div>
+    <input id="file" type="file" accept=".json" hidden>
+  </section>
+  <details open id="phrases"><summary id="setName">Gesture Guide</summary><ul id="guide"></ul><button id="next" style="width:100%;margin-bottom:12px">🤘 Switch set</button></details>
 </main>
 <video id="video" class="src" playsinline muted autoplay></video>
 
@@ -76,24 +105,179 @@ const $ = id => document.getElementById(id);
 const video = $('video'), view = $('view'), ctx = view.getContext('2d');
 const frame = document.createElement('canvas'), fctx = frame.getContext('2d'); // copy of latest frame
 
+// [emoji, gesture name]
 const GESTURES = {
-  palm:  ['✋','Open Palm','Hello'],
-  up:    ['👍','Thumbs Up','Yes, good'],
-  down:  ['👎','Thumbs Down','No'],
-  peace: ['✌️','Peace Sign','Thank you'],
-  fist:  ['✊','Closed Fist','Help'],
-  point: ['☝️','Pointing Up','Water']
+  palm:['✋','Open Palm'], up:['👍','Thumbs Up'], down:['👎','Thumbs Down'], peace:['✌️','Peace Sign'],
+  fist:['✊','Closed Fist'], point:['☝️','Pointing Up'], love:['🤟','Thumb, index, pinky'],
+  call:['🤙','Call Me'], three:['3️⃣','Three fingers'], four:['4️⃣','Four, thumb folded'], rock:['🤘','Switch set']
 };
-$('guide').innerHTML = Object.values(GESTURES)
-  .map(([e,n,w]) => `<li><span>${e}</span><span>${n}</span><b>${w}</b></li>`).join('');
+const KEYS = Object.keys(GESTURES).slice(0, 10);
+// Each set follows the order of KEYS. [English, Bangla]
+const SETS = [[
+  ['Hello, how are you?','হ্যালো, আপনি কেমন আছেন?'],
+  ['Yes, that is good.','হ্যাঁ, এটা ভালো।'],
+  ['No, I do not want that.','না, আমি এটা চাই না।'],
+  ['Thank you very much.','আপনাকে অনেক ধন্যবাদ।'],
+  ['Please help me.','দয়া করে আমাকে সাহায্য করুন।'],
+  ['I need some water.','আমার একটু পানি দরকার।'],
+  ['I am happy to meet you.','আপনার সাথে দেখা হয়ে ভালো লাগলো।'],
+  ['Please call my family.','দয়া করে আমার পরিবারকে ফোন করুন।'],
+  ['I am hungry.','আমার ক্ষুধা লেগেছে।'],
+  ['Where is the toilet?','টয়লেট কোথায়?']
+],[
+  ['Please stop here.','দয়া করে এখানে থামুন।'],
+  ['I am fine.','আমি ভালো আছি।'],
+  ['I am feeling sick.','আমার শরীর খারাপ লাগছে।'],
+  ['How much does this cost?','এটার দাম কত?'],
+  ['Please take me to a hospital.','দয়া করে আমাকে হাসপাতালে নিয়ে যান।'],
+  ['Which way should I go?','আমি কোন দিকে যাব?'],
+  ['Please call the police.','দয়া করে পুলিশকে ফোন করুন।'],
+  ['I am lost.','আমি পথ হারিয়ে ফেলেছি।'],
+  ['I cannot speak. I use hand signs.','আমি কথা বলতে পারি না। আমি হাতের ইশারা ব্যবহার করি।'],
+  ['Please write it down for me.','দয়া করে আমাকে লিখে দিন।']
+]];
+let set = 0, lang = 0, world = null;
+
+/* ---------- ASL fingerspelling (J and Z need movement, so they are left out) ---------- */
+const HOW = {
+  A:'Fist, thumb resting against the side of the index finger.', B:'Four fingers straight and together, thumb across the palm.',
+  C:'Curve your hand into a C.', D:'Index up; thumb touches the middle fingertip.', E:'Bend the fingers down so the tips rest on the thumb.',
+  F:'Thumb and index make a circle; other three up.', G:'Index and thumb point sideways, side by side.', H:'Index and middle together, pointing sideways.',
+  I:'Fist with the little finger up.', K:'Index and middle up and apart, thumb touching the middle finger.', L:'Index up, thumb out: an L shape.',
+  M:'Thumb tucked under three fingers.', N:'Thumb tucked under two fingers.', O:'All fingertips meet the thumb in an O.',
+  P:'The K shape, pointed down.', Q:'The G shape, pointed down.', R:'Cross the index and middle fingers.',
+  S:'Fist with the thumb across the front of the fingers.', T:'Thumb poking up between index and middle.', U:'Index and middle up, together.',
+  V:'Index and middle up, apart.', W:'Index, middle and ring up, spread.', X:'Index finger bent into a hook.', Y:'Thumb and little finger out.'
+};
+let samples = {}, pick = null, recording = null, spelled = '';
+try { samples = JSON.parse(localStorage.getItem('asl')) || {}; } catch (e) {}
+const asl = () => $('kind').value === 'asl';
+const save = () => { try { localStorage.setItem('asl', JSON.stringify(samples)); } catch (e) {} };
+
+// 21 3D points, measured from the wrist and divided by palm length (hand size does not matter).
+function features() {
+  const o = world[0], size = Math.hypot(world[9].x-o.x, world[9].y-o.y, world[9].z-o.z) || 1;
+  return world.flatMap(p => [p.x-o.x, p.y-o.y, p.z-o.z].map(v => +(v/size).toFixed(3)));
+}
+// Nearest neighbours: compare the live hand with everything you recorded.
+function matchLetter() {
+  const f = features(), near = [];
+  for (const [letter, list] of Object.entries(samples))
+    for (const t of list) near.push([Math.sqrt(t.reduce((sum, v, i) => sum + (v-f[i])**2, 0) / 21), letter]);
+  const votes = {};
+  near.sort((a, b) => a[0]-b[0]).slice(0, 5).filter(n => n[0] < 0.25).forEach(n => votes[n[1]] = (votes[n[1]] || 0) + 1);
+  const best = Object.entries(votes).sort((a, b) => b[1]-a[1])[0];
+  return best && best[1] >= 3 ? best[0] : null;
+}
+function renderGrid() {
+  $('grid').innerHTML = Object.keys(HOW).map(l =>
+    `<button data-l="${l}" class="${samples[l] ? 'taught' : ''}" aria-pressed="${l === pick}">${l}</button>`).join('');
+}
 
 let mode = 'user', token = 0, stream = null, espImg = null, espTimer = 0;
 let camError = '';
 let hands = null, ready = false, busy = false, landmarks = null, sentToken = 0, lastTime = -1;
 
+/* ---------- ASL signs: movement and two hands ----------
+   A sign starts when a hand enters the picture and ends when your hands leave it.
+   Each recording is shrunk to 20 steps and compared with Dynamic Time Warping,
+   so signing a bit faster or slower still matches. */
+// name: [Bangla, how to make it]
+const SIGNS = {
+  'I / me':['আমি','Point your index finger to your chest.'], 'You':['আপনি','Point your index finger forward.'],
+  'My':['আমার','Flat palm on your chest.'], 'Name':['নাম','Index and middle fingers of both hands; tap one pair across the other twice.'],
+  'Hello':['হ্যালো','Flat hand at your forehead, move it outward.'], 'Thank you':['ধন্যবাদ','Flat hand from your chin, move it forward.'],
+  'Please':['দয়া করে','Flat hand circles on your chest.'], 'Sorry':['দুঃখিত','Fist circles on your chest.'],
+  'Yes':['হ্যাঁ','Fist nods up and down.'], 'No':['না','Index and middle fingers snap onto the thumb.'],
+  'Help':['সাহায্য','Thumbs-up hand on your flat palm; lift both.'], 'Water':['পানি','Three fingers up (W); tap index on chin.'],
+  'Eat':['খাওয়া','Fingertips together, tap your mouth.'], 'Drink':['পান করা','C-shaped hand tips toward your mouth.'],
+  'Bathroom':['টয়লেট','Fist with thumb between index and middle; shake it.'], 'Mother':['মা','Open hand, thumb taps your chin.'],
+  'Father':['বাবা','Open hand, thumb taps your forehead.'], 'Friend':['বন্ধু','Hook your index fingers, then swap which is on top.'],
+  'Good':['ভালো','Flat hand from chin down into your other palm.'], 'Now':['এখন','Both Y hands, palms up, drop down.'],
+  'Where':['কোথায়','Index finger up, shake side to side.'], 'What':['কী','Both palms up, shake them a little.'],
+  'Want':['চাই','Both open hands pull toward you as fingers curl.'], 'More':['আরও','Fingertips of both hands bunched; tap them together.'],
+  'Stop':['থামুন','Edge of one flat hand chops onto the other palm.']
+};
+let trained = {}, seq = [], lastHand = 0, teaching = null, signed = [], allHands = [];
+try { trained = JSON.parse(localStorage.getItem('signs')) || {}; } catch (e) {}
+const signing = () => $('kind').value === 'signs';
+const info = m => $('sinfo').textContent = m;
+const keep = () => { try { localStorage.setItem('signs', JSON.stringify(trained)); } catch (e) { info('Storage is full. Back up, then forget some signs.'); } };
+const signName = n => lang && SIGNS[n] ? SIGNS[n][0] : n === 'I / me' ? 'I' : n;
+
+// One frame: two slots (screen left, right) of [wrist position, 3D hand shape]
+function handFrame(r) {
+  const list = r.multiHandLandmarks.map((lm, n) => {
+    const p = r.multiHandWorldLandmarks[n], o = p[0];
+    const size = Math.hypot(p[9].x-o.x, p[9].y-o.y, p[9].z-o.z) || 1;
+    return [+(lm[0].x * frame.width / frame.height).toFixed(2), +lm[0].y.toFixed(2),
+      ...p.flatMap(q => [q.x-o.x, q.y-o.y, q.z-o.z].map(v => +(v/size).toFixed(2)))];
+  }).sort((a, b) => a[0]-b[0]);
+  return [list[0], list[1] || null];
+}
+function cost(a, b) {
+  let sum = 0, used = 0;
+  for (let h = 0; h < 2; h++) {
+    const x = a[h], y = b[h];
+    if (!x && !y) continue;
+    used++;
+    if (!x || !y) { sum += 1.5; continue; }
+    let shape = 0;
+    for (let n = 2; n < 65; n++) shape += (x[n]-y[n])**2;
+    sum += Math.hypot(x[0]-y[0], x[1]-y[1]) * 3 + Math.sqrt(shape / 21);
+  }
+  return sum / (used || 1);
+}
+function dtw(a, b) {
+  let prev = Array(21).fill(Infinity); prev[0] = 0;
+  for (let i = 1; i <= 20; i++) {
+    const row = Array(21).fill(Infinity);
+    for (let j = Math.max(1, i-5); j <= Math.min(20, i+5); j++)
+      row[j] = cost(a[i-1], b[j-1]) + Math.min(prev[j], row[j-1], prev[j-1]);
+    prev = row;
+  }
+  return prev[20] / 20;
+}
+function finishSign() {
+  const raw = seq; seq = [];
+  if (raw.length < 6) return info('Too short. Try the sign again.');
+  const s = Array.from({ length: 20 }, (_, i) => raw[Math.round(i * (raw.length-1) / 19)]);
+  if (teaching) {
+    const list = trained[teaching] = [...(trained[teaching] || []), s].slice(-5);
+    keep(); info(`${teaching}: example ${list.length} of 5 saved.`);
+    if (list.length === 5) teaching = null;
+    return listSigns();
+  }
+  let best = null, score = Infinity;
+  for (const [name, list] of Object.entries(trained))
+    for (const t of list) { const d = dtw(s, t); if (d < score) { score = d; best = name; } }
+  if (!best) return info('Teach a sign first.');
+  if (score > +$('loose').value) return info(`Not sure. Closest: ${best} (score ${score.toFixed(2)}).`);
+  info(`${best} (score ${score.toFixed(2)})`);
+  signed.push(best); render(); say(signName(best));
+}
+function signFrame(r) {
+  const now = performance.now();
+  if (r.multiHandLandmarks?.length) {
+    lastHand = now; seq.push(handFrame(r));
+    if (seq.length > 90) seq.shift();
+    $('badge').textContent = teaching ? `Recording ${teaching}` : 'Watching your sign…';
+  } else {
+    $('badge').textContent = teaching ? `Show: ${teaching}` : 'Hands down. Ready';
+    if (seq.length && now - lastHand > 400) finishSign();
+  }
+}
+function listSigns() {
+  const chosen = $('signPick').value;
+  const names = [...new Set([...Object.keys(SIGNS), ...Object.keys(trained)])];
+  $('signPick').replaceChildren(...names.map(n => new Option(`${n} (${trained[n]?.length || 0}/5)`, n)));
+  if (names.includes(chosen)) $('signPick').value = chosen;
+  $('signHow').textContent = SIGNS[$('signPick').value]?.[1] || 'Your own sign.';
+}
+
 /* ---------- Video sources ---------- */
 function stopSources() {
-  token++; landmarks = null; lastTime = -1; clearTimeout(espTimer);
+  token++; landmarks = world = null; allHands = []; seq = []; lastTime = -1; clearTimeout(espTimer);
   if (stream) stream.getTracks().forEach(t => t.stop());
   stream = null; video.srcObject = null;
   if (espImg) { espImg.onerror = null; espImg.src = ''; espImg.remove(); espImg = null; } // closes MJPEG
@@ -171,7 +355,11 @@ function draw(w, h) {
   ctx.save();
   if (mode === 'user') { ctx.translate(w, 0); ctx.scale(-1, 1); }
   ctx.drawImage(frame, 0, 0);
-  if (landmarks) {
+  if (signing()) { // keep your head inside this oval so positions match your training
+    ctx.strokeStyle = '#ffffff88'; ctx.lineWidth = 3; ctx.beginPath();
+    ctx.ellipse(w/2, h*0.28, h*0.11, h*0.15, 0, 0, 7); ctx.stroke();
+  }
+  for (const landmarks of allHands) {
     const u = Math.max(w, h) / 200;
     ctx.strokeStyle = '#4de1c1'; ctx.lineWidth = u;
     for (const [a, b] of window.HAND_CONNECTIONS) {
@@ -186,23 +374,32 @@ function draw(w, h) {
 
 /* ---------- Gesture classification ---------- */
 function classify(lm, w, h) {
-  const p = lm.map(q => ({ x: q.x*w, y: q.y*h, z: q.z*w })); // undo aspect distortion
+  // Finger shape uses MediaPipe's 3D world landmarks, which cope better with side and top views.
+  const p = world;
   const sub = (a, b) => [p[a].x-p[b].x, p[a].y-p[b].y, p[a].z-p[b].z];
   const dist = (a, b) => Math.hypot(...sub(a, b));
   const cos = (a, b) => (a[0]*b[0]+a[1]*b[1]+a[2]*b[2]) / (Math.hypot(...a)*Math.hypot(...b) || 1);
-  // A finger is extended if it is fairly straight and its tip is well away from the wrist.
   const ext = m => cos(sub(m+1, m), sub(m+3, m+1)) > 0.5 && dist(m+3, 0) > dist(m+1, 0) * 1.1;
   const [i, m, r, k] = [5, 9, 13, 17].map(ext);
   const thumb = cos(sub(3, 2), sub(4, 3)) > 0.6 && dist(4, 5) > dist(0, 9) * 0.55;
-  const vertical = (tip, base) => sub(tip, base)[1] / (dist(tip, base) || 1); // -1 = up, 1 = down
+  // How "up" a finger points on screen, after allowing for the chosen camera angle.
+  const a = $('angle').value * Math.PI / 180;
+  const up = (tip, base) => {
+    const x = (lm[tip].x - lm[base].x) * w * (mode === 'user' ? -1 : 1);
+    const y = (lm[tip].y - lm[base].y) * h;
+    return (x * Math.sin(a) - y * Math.cos(a)) / (Math.hypot(x, y) || 1);
+  };
 
-  if (i && m && r && k) return thumb ? 'palm' : null;
+  if (i && m && r && k) return thumb ? 'palm' : 'four';
+  if (i && m && r && !k) return 'three';
   if (i && m && !r && !k) return 'peace';
-  if (i && !m && !r && !k) return vertical(8, 5) < -0.7 ? 'point' : null;
+  if (i && !m && !r && k) return thumb ? 'love' : 'rock';
+  if (i && !m && !r && !k) return up(8, 5) > 0.6 ? 'point' : null;
+  if (!i && !m && !r && k) return thumb ? 'call' : null;
   if (!i && !m && !r && !k) {
     if (!thumb) return 'fist';
-    const v = vertical(4, 2);
-    return v < -0.7 ? 'up' : v > 0.7 ? 'down' : null;
+    const v = up(4, 2);
+    return v > 0.6 ? 'up' : v < -0.6 ? 'down' : null;
   }
   return null;
 }
@@ -212,14 +409,16 @@ let held = null, since = 0, seen = 0, cooldown = 0, locked = null;
 function resetHold() { held = locked = null; $('fill').style.width = '0'; }
 
 function updateHold(w, h) {
+  if (signing()) return;
   const now = performance.now();
-  const g = landmarks ? classify(landmarks, w, h) : null;
+  if (recording) { $('badge').textContent = recording.wait > performance.now() ? `Get ready: ${recording.letter}` : `Recording ${recording.letter}: ${recording.list.length}/30`; return; }
+  const g = landmarks && world ? (asl() ? matchLetter() : classify(landmarks, w, h)) : null;
   if (g) seen = now;
   // ignore flickers shorter than 200 ms
   if (g !== held && (g || now - seen > 200)) { held = g; since = now; }
   if (locked && held !== locked) locked = null; // released: same word may fire again
 
-  $('badge').textContent = held ? `${GESTURES[held][0]} ${GESTURES[held][1]}`
+  $('badge').textContent = held ? (asl() ? `Letter ${held}` : `${GESTURES[held][0]} ${GESTURES[held][1]}`)
     : landmarks ? 'Tracking…' : 'No Hand Detected';
 
   let progress = 0;
@@ -230,31 +429,75 @@ function updateHold(w, h) {
 }
 
 /* ---------- Speech and sentence ---------- */
-const words = [];
-let muted = false;
-function say(text) {
+const words = []; // [set, index], so the text follows the chosen language
+let muted = false, current = null;
+const text = ([s, n]) => SETS[s][n][lang];
+function say(t, english) {
   if (muted || !('speechSynthesis' in window)) return;
   speechSynthesis.cancel();
-  const u = new SpeechSynthesisUtterance(text);
-  u.lang = 'en-US'; u.rate = 0.9;
+  const u = new SpeechSynthesisUtterance(t);
+  const bangla = lang && !english;
+  u.lang = bangla ? 'bn-BD' : 'en-US'; u.rate = 0.9;
+  const voices = speechSynthesis.getVoices();
+  const voice = voices.find(v => v.lang.replace('_','-') === u.lang) || voices.find(v => v.lang.startsWith(u.lang.slice(0,2)));
+  if (voice) u.voice = voice;
+  $('note').textContent = bangla && voices.length && !voice ? 'No Bangla voice found. Install Bangla in your phone\'s Text-to-speech settings.' : '';
   speechSynthesis.speak(u);
 }
-function confirmWord(g, now) {
-  const word = GESTURES[g][2];
-  cooldown = now + 1500; locked = g;
-  words.push(word);
-  $('word').textContent = word;
-  $('sentence').textContent = words.join(' · ');
+function render() {
+  if (signing()) {
+    $('word').textContent = signed.length ? signName(signed.at(-1)) : '…';
+    $('sentence').textContent = signed.map(signName).join(' ');
+    return;
+  }
+  if (asl()) {
+    $('word').textContent = spelled.slice(-1) || '…';
+    $('sentence').textContent = spelled;
+    return renderGrid();
+  }
+  $('word').textContent = current ? text(current) : '…';
+  $('sentence').textContent = words.map(text).join(' ');
   $('sentence').scrollTop = $('sentence').scrollHeight;
-  say(word);
+  $('setName').textContent = `Gesture Guide: set ${set + 1} of 2 (${set ? 'outside' : 'daily needs'})`;
+  $('guide').innerHTML = KEYS.map((key, n) =>
+    `<li><button data-n="${n}" title="${GESTURES[key][1]}"><span>${GESTURES[key][0]}</span><span>${SETS[set][n][lang]}</span></button></li>`).join('');
+}
+function add(n) {
+  current = [set, n]; words.push(current); render(); say(text(current));
+}
+function nextSet() {
+  set = 1 - set; render(); say(lang ? `সেট ${set ? 'দুই' : 'এক'}` : `Set ${set + 1}`);
+}
+function confirmWord(g, now) {
+  cooldown = now + 1500; locked = g;
+  if (asl()) { spelled += g; render(); say(g.toLowerCase(), true); }
+  else g === 'rock' ? nextSet() : add(KEYS.indexOf(g));
 }
 
 /* ---------- Controls ---------- */
 document.querySelectorAll('.seg button').forEach(b => b.onclick = () => selectSource(b.dataset.src));
 $('connect').onclick = connectESP;
-$('speak').onclick = () => words.length && say(words.join('. '));
+$('speak').onclick = () => signing() ? signed.length && say(signed.map(signName).join(' ')) : asl() ? spelled && say(spelled.toLowerCase(), true) : words.length && say(words.map(text).join(' '));
+$('kind').onchange = () => { $('asl').hidden = !asl(); $('phrases').hidden = $('kind').value !== 'phrase'; $('signs').hidden = !signing(); recording = teaching = null; seq = [];
+  hands?.setOptions({ maxNumHands: signing() ? 2 : 1 }); resetHold(); render(); };
+$('space').onclick = () => { const w = spelled.trim().split(' ').pop(); if (w) say(w.toLowerCase(), true); spelled = spelled.trim() + ' '; render(); };
+$('del').onclick = () => { spelled = spelled.slice(0, -1); render(); };
+$('grid').onclick = e => {
+  const l = e.target.dataset.l; if (!l) return;
+  pick = l; $('how').textContent = `${l}: ${HOW[l]}`;
+  $('teach').disabled = $('forget').disabled = false; renderGrid();
+};
+$('teach').onclick = () => {
+  recording = { letter: pick, list: [], wait: performance.now() + 3000 };
+  $('stage').scrollIntoView({ behavior: 'smooth' });
+};
+$('forget').onclick = () => { delete samples[pick]; save(); renderGrid(); };
+$('next').onclick = nextSet;
+$('guide').onclick = e => { const b = e.target.closest('button'); if (b) add(+b.dataset.n); };
+$('lang').onchange = () => { lang = +$('lang').value; render(); };
+render();
 $('clear').onclick = () => {
-  words.length = 0; $('sentence').textContent = ''; $('word').textContent = '…';
+  words.length = 0; current = null; spelled = ''; signed = []; seq = []; recording = teaching = null; render();
   if ('speechSynthesis' in window) speechSynthesis.cancel();
 };
 $('mute').onclick = () => {
@@ -264,11 +507,30 @@ $('mute').onclick = () => {
   if (muted && 'speechSynthesis' in window) speechSynthesis.cancel();
 };
 $('startBtn').onclick = () => {
-  say('Ready'); // phones only allow speech after a tap
+  say(lang ? 'প্রস্তুত' : 'Ready'); // phones only allow speech after a tap
   $('start').hidden = true;
   navigator.wakeLock?.request('screen').catch(() => {});
   selectSource('user');
 };
+
+$('signPick').onchange = () => { teaching = null; listSigns(); };
+$('sTeach').onclick = () => { teaching = $('signPick').value; seq = [];
+  info(`Teaching ${teaching}: do it 5 times, lowering your hands after each.`);
+  $('stage').scrollIntoView({ behavior: 'smooth' }); };
+$('sForget').onclick = () => { delete trained[$('signPick').value]; teaching = null; keep(); listSigns(); };
+$('sAdd').onclick = () => { const n = $('newName').value.trim(); if (!n) return info('Type a name below first.');
+  trained[n] ||= []; listSigns(); $('signPick').value = n; listSigns(); };
+$('sBack').onclick = () => { signed.pop(); render(); };
+$('sExport').onclick = () => { const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify({ signs: trained, letters: samples })]));
+  a.download = 'gesturevoice-training.json'; a.click(); };
+$('sImport').onclick = () => $('file').click();
+$('file').onchange = async () => {
+  try { const d = JSON.parse(await $('file').files[0].text());
+    trained = d.signs || {}; samples = d.letters || {}; keep(); save(); listSigns(); info('Training restored.');
+  } catch (e) { info('That file is not a training backup.'); }
+};
+listSigns();
 
 /* ---------- MediaPipe setup ---------- */
 (async () => {
@@ -276,7 +538,18 @@ $('startBtn').onclick = () => {
     hands = new Hands({ locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${f}` });
     hands.setOptions({ maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: 0.7, minTrackingConfidence: 0.6, selfieMode: false });
     hands.onResults(r => {
-      if (sentToken === token) landmarks = r.multiHandLandmarks?.[0] || null; // drop stale results
+      if (sentToken !== token) return; // drop stale results
+      landmarks = r.multiHandLandmarks?.[0] || null;
+      world = r.multiHandWorldLandmarks?.[0] || null;
+      allHands = r.multiHandLandmarks || [];
+      if (signing()) signFrame(r);
+      if (recording && world && performance.now() > recording.wait) {
+        recording.list.push(features());
+        if (recording.list.length >= 30) {
+          samples[recording.letter] = recording.list; save(); renderGrid();
+          say(`${recording.letter} saved`, true); recording = null; resetHold();
+        }
+      }
     });
     await hands.initialize();
     ready = true;
